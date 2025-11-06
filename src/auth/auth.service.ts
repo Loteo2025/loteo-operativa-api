@@ -1,42 +1,123 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { SignUpDto } from './dto/signUpUser.dto';
 import * as bcrypt from 'bcrypt';
 import { SignInDto } from './dto/signIn.dto';
+import { generateRefreshToken, hashToken } from './token.utils';
+import { JwtService } from '@nestjs/jwt';
 
 @Injectable()
 export class AuthService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private jwtService: JwtService,
+  ) {}
 
-  async login(dto: SignInDto) {
-    // Buscar el usuario por su email
-    const user = await this.prisma.user.findUnique({
-      where: {
-        email: dto.email,
+  async validateUser(email: string, passwordHash: string) {
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (user && (await bcrypt.compare(passwordHash, user.passwordHash))) {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { passwordHash, ...result } = user;
+      return result;
+    }
+    return null;
+  }
+
+  async login(signInDto: SignInDto) {
+    const user = await this.validateUser(
+      signInDto.email,
+      signInDto.passwordHash,
+    );
+    if (!user) {
+      throw new UnauthorizedException('Invalid credentials');
+    }
+
+    const payload = { sub: user.id, email: user.email, role: user.role };
+
+    const accessToken = this.jwtService.signAsync(payload, {
+      secret: process.env.JWT_ACCESS_SECRET,
+      expiresIn: parseInt(process.env.JWT_ACCESS_EXPIRES_IN || '3600', 10),
+    });
+
+    const rawRefreshToken = generateRefreshToken();
+    const hashedRefreshToken = hashToken(rawRefreshToken);
+
+    const expiresAt = new Date(
+      Date.now() + this.msToMs(process.env.JWT_REFRESH_EXPIRES_IN || '7d'),
+    );
+
+    await this.prisma.refreshToken.create({
+      data: {
+        tokenHash: hashedRefreshToken,
+        expiresAt,
+        user: {
+          connect: {
+            id: user.id,
+          },
+        },
       },
     });
 
-    // Si el usuario no existe, lanzar una excepción
-    if (!user) {
-      throw new ForbiddenException('Credenciales incorrectas');
+    return {
+      accessToken: await accessToken,
+      refreshToken: rawRefreshToken,
+    };
+  }
+
+  async refresh(userId: string, rawRefreshToken: string) {
+    const refreshHash = hashToken(rawRefreshToken);
+    const tokenRecord = await this.prisma.refreshToken.findFirst({
+      where: {
+        userId,
+        tokenHash: refreshHash,
+        revoked: false,
+        expiresAt: { gt: new Date() },
+      },
+    });
+
+    if (!tokenRecord) {
+      throw new UnauthorizedException('Invalid or expired refresh token');
     }
 
-    // Comparar la contraseña proporcionada con el hash almacenado
-    const passwordMatches = await bcrypt.compare(
-      dto.passwordHash,
-      user.passwordHash,
+    await this.prisma.refreshToken.update({
+      where: { id: tokenRecord.id },
+      data: {
+        revoked: true,
+      },
+    });
+
+    const newRaw = generateRefreshToken();
+    const newHash = hashToken(newRaw);
+    const expiresAt = new Date(
+      Date.now() + this.msToMs(process.env.JWT_REFRESH_EXPIRES_IN || '7d'),
     );
 
-    // Si las contraseñas no coinciden, lanzar una excepción
-    if (!passwordMatches) {
-      throw new ForbiddenException('Credenciales incorrectas');
-    }
+    await this.prisma.refreshToken.create({
+      data: {
+        tokenHash: newHash,
+        expiresAt,
+        user: {
+          connect: {
+            id: userId,
+          },
+        },
+      },
+    });
 
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { passwordHash, ...userWithoutPassword } = user;
+    const payload = { sub: userId };
+    const accessToken = this.jwtService.signAsync(payload, {
+      secret: process.env.JWT_ACCESS_SECRET,
+      expiresIn: parseInt(process.env.JWT_ACCESS_EXPIRES_IN || '900', 10),
+    });
 
-    // Retornar el usuario si las credenciales son correctas
-    return { message: 'Inicio de sesión exitoso!', userWithoutPassword };
+    return {
+      accessToken,
+      refreshToken: newRaw,
+    };
   }
 
   async registerUser(dto: SignUpDto) {
@@ -56,5 +137,14 @@ export class AuthService {
       console.log(error.message);
       throw new ForbiddenException(error.message);
     }
+  }
+
+  private msToMs(period: string) {
+    if (period.endsWith('d'))
+      return Number(period.slice(0, -1)) * 24 * 60 * 60 * 1000;
+
+    if (period.endsWith('s')) return Number(period.slice(0, -1)) * 1000;
+
+    return 7 * 24 * 60 * 60 * 1000; // default 7 days
   }
 }

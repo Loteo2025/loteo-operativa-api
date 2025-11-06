@@ -47,10 +47,25 @@ model User {
   sede      Sede?    @relation(fields: [sedeId], references: [id])
   loteId    String?
 
+  refreshTokens RefreshToken[]
+
   // Saldo
   balance     Int    @default(2000)
   balanceUsed Int    @default(0)
   lotes       Lote[]
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  tokenHash String
+  userId    String
+  revoked    Boolean  @default(false)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relaciones
+  user User @relation(fields: [userId], references: [id])
 }
 
 model Empresa {
